@@ -4,20 +4,36 @@ on:
   schedule:
     - cron: "17 4 * * *"   # daily, 04:17 UTC
   workflow_dispatch:
+    inputs:
+      test_failure:
+        description: "Fail on purpose, to test the failure alert"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: write   # commit the feed
+  actions: write    # keep the schedule enabled
+  issues: write     # open an issue when a run fails
 
 jobs:
   update:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Test failure (manual runs only)
+        if: ${{ inputs.test_failure }}
+        run: exit 1
+
       - name: Build feed
         run: python3 luma_ams_ics.py luma-amsterdam.ics
+
       - name: Commit feed
         run: |
           git config user.name "github-actions[bot]"
@@ -25,3 +41,20 @@ jobs:
           git add luma-amsterdam.ics
           git diff --cached --quiet || git commit -m "Update feed $(date -u +%F)"
           git push
+
+      # GitHub turns off schedules in public repos after 60 days without
+      # activity. Re-enabling the workflow on every run resets that count.
+      - name: Keep schedule enabled
+        if: always()
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/update.yml/enable"
+
+      # One open issue at a time, so a broken feed does not alert you daily.
+      - name: Open an issue on failure
+        if: failure()
+        run: |
+          title="Luma feed update failed"
+          if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[].number')" ]; then
+            gh issue create --title "$title" --body "Run: ${{ github.server_url }}/$GH_REPO/actions/runs/${{ github.run_id }}
+
+          Close this issue once fixed. A new one opens on the next failure."
+          fi
